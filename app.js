@@ -3,7 +3,7 @@ import { recognize, isDemo } from './recognition.js';
 
 const $ = s => document.querySelector(s);
 const scanner = $('#scanner'), video = $('#video'), still = $('#still'), sheet = $('#sheet'), body = $('#body');
-const VERSION = '1.1';
+const VERSION = '1.2';
 let lastOutcome = null;
 let mode = 'vehicle', stream, job, cameraStarting = false, stillImage = null;
 
@@ -143,6 +143,11 @@ function updateBadge() {
 $('#badge').onclick = () => (stillImage ? clearStill() : openSettings());
 
 /* ---------- scanning ---------- */
+function unfreeze() {
+  if (stillImage) return;
+  still.hidden = true;
+  still.classList.remove('frozen');
+}
 const getCoords = () => new Promise(resolve => {
   if (!settings.location || !navigator.geolocation) return resolve(null);
   navigator.geolocation.getCurrentPosition(
@@ -167,19 +172,25 @@ async function scan() {
   // Demo mode works without a camera so the whole flow can be tried anywhere.
   if (!image && !isDemo()) return fail('No camera image yet. Enable the camera or choose a photo.');
   const controller = job = new AbortController();
-  const timeout = setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), 45000);
+  // Freeze the captured frame so the phone can be lowered while waiting.
+  if (image && !stillImage) { still.src = image; still.hidden = false; still.classList.add('frozen'); }
+  const started = Date.now();
+  let model = '';
+  const tick = () => setStatus(`Scanning ${Math.round((Date.now() - started) / 1000)}s${image ? '. You can lower your phone' : ''}${model ? ` · ${model}` : ''}`);
+  const timer = setInterval(tick, 1000);
   const scanMode = mode;
   scanner.classList.add('busy');
   $('#cancel').hidden = false;
   $('#hint').hidden = true;
   $('#scan').disabled = true;
-  setStatus('Scanning');
+  tick();
   feedback('start');
   try {
     const coords = scanMode === 'place' ? await getCoords() : null;
     controller.signal.throwIfAborted();
-    const result = await recognize({ mode: scanMode, image, coords, signal: controller.signal });
+    const result = await recognize({ mode: scanMode, image, coords, signal: controller.signal, onModel: m => { model = m; tick(); } });
     controller.signal.throwIfAborted();
+    clearInterval(timer);
     scanner.classList.remove('busy');
     scanner.classList.add('locked');
     setStatus(result.category === 'unknown' ? 'No subject found' : 'Scan successful');
@@ -187,15 +198,17 @@ async function scan() {
     present(() => showResult(result, { image, coords, mode: scanMode }));
   } catch (err) {
     if (controller.byUser) return;
-    const why = err.name === 'TimeoutError' || controller.signal.reason?.name === 'TimeoutError' ? 'The scan took too long.'
+    let why = err.name === 'TimeoutError' ? 'Google did not reply in time. Try again, and check your signal.'
       : err.name === 'AbortError' ? 'The scan was interrupted, usually because the app went into the background. Scan again.'
       : err.status === 429 ? 'You have hit the free limit for now. Wait a minute, or try again tomorrow.'
       : [400, 401, 403].includes(err.status) ? `Google rejected the request. Check your key in Settings. (${err.message})`
       : `Recognition unavailable. (${err.message})`;
+    if (err.tried) why += ` Tried: ${err.tried}`;
     setStatus('Scan failed');
     present(() => show('Scan failed', para(why), button('Close', () => sheet.close()), button('Enter it manually', () => openSearch(scanMode), 'primary')), why);
   } finally {
-    clearTimeout(timeout);
+    clearInterval(timer);
+    if (!sheet.open && (job === controller || job === null)) unfreeze();
     if (job === controller) job = null;
     scanner.classList.remove('busy');
     $('#cancel').hidden = true;
@@ -203,7 +216,7 @@ async function scan() {
     $('#scan').disabled = false;
   }
 }
-function cancelScan() { if (job) job.byUser = true; job?.abort(); job = null; }
+function cancelScan() { unfreeze(); if (job) job.byUser = true; job?.abort(); job = null; }
 $('#cancel').onclick = () => { cancelScan(); ready(); setStatus('Scan cancelled'); };
 
 /* press and hold */
@@ -538,7 +551,7 @@ document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
 const open = { collection: openCollection, search: () => openSearch(), settings: openSettings };
 document.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { cancelScan(); open[b.dataset.open](); });
 $('#close').onclick = () => sheet.close();
-sheet.addEventListener('close', ready);
+sheet.addEventListener('close', () => { if (!job) unfreeze(); ready(); });
 $('#enable').onclick = startCamera;
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { job?.abort(); release(); stopCamera(); }

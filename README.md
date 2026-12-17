@@ -24,7 +24,7 @@ The app starts in **Demo Mode** with sample results.
 
 Never put your key in these files. The repository is public.
 
-Free-tier limits and model names are set by Google and change. The app picks an available Flash model itself; you can force one in Settings. Google may use free-tier images to improve its products.
+Free-tier limits and model names are set by Google and change. The app tries the faster Flash-Lite models first, then Flash; you can force one in Settings. Google may use free-tier images to improve its products.
 
 ## Run locally
 

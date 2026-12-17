@@ -1,5 +1,5 @@
 // Offline app shell. Network first so updates from GitHub show up; cache when offline.
-const CACHE = 'waink-v2';
+const CACHE = 'waink-v3';
 const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'store.js', 'recognition.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(FILES)).then(() => self.skipWaiting())));

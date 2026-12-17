@@ -2,6 +2,7 @@
 // The UI only calls recognize(); swap vendors here.
 import { settings } from './store.js';
 
+export const ATTEMPT_MS = 30000;
 const API = 'https://generativelanguage.googleapis.com/v1beta';
 const LEVELS = ['high', 'medium', 'low', 'unknown'];
 
@@ -86,17 +87,36 @@ async function candidates(signal) {
   if (settings.model) return [settings.model];
   if (!models) {
     const data = await request('models?pageSize=200', { signal });
-    const rank = m => parseFloat(m.split('-')[1]) - (m.endsWith('lite') ? 0.01 : 0);
+    const rank = m => parseFloat(m.split('-')[1]) + (m.endsWith('lite') ? 100 : 0);
     models = data.models
       .filter(m => m.supportedGenerationMethods?.includes('generateContent'))
       .map(m => m.name.replace('models/', ''))
       .filter(m => /^gemini-\d+(\.\d+)?-flash(-lite)?$/.test(m))
       .sort((a, b) => rank(b) - rank(a));
   }
-  return models.slice(0, 5);
+  return models.slice(0, 4);
 }
 
-async function gemini(mode, image, coords, signal) {
+// One model gets a limited time, so a stalled one does not use up the whole scan.
+async function attempt(path, options, signal, ms) {
+  const own = new AbortController();
+  let timedOut = false;
+  const stop = () => own.abort();
+  const timer = setTimeout(() => { timedOut = true; own.abort(); }, ms);
+  signal.addEventListener('abort', stop, { once: true });
+  try {
+    signal.throwIfAborted();
+    return await request(path, { ...options, signal: own.signal });
+  } catch (err) {
+    if (timedOut) throw Object.assign(new Error('no reply in time'), { name: 'TimeoutError' });
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', stop);
+  }
+}
+
+async function gemini(mode, image, coords, signal, onModel) {
   let prompt = PROMPTS[mode];
   if (coords && mode === 'place') prompt += `\nThe photo was taken near latitude ${coords.lat}, longitude ${coords.lon}.`;
   const body = JSON.stringify({
@@ -104,24 +124,28 @@ async function gemini(mode, image, coords, signal) {
     generationConfig: { responseMimeType: 'application/json' },
   });
   let lastError = new Error('No compatible model found');
+  const tried = [];
   for (const model of await candidates(signal)) {
     try {
-      const data = await request(`models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', body, signal });
+      onModel?.(model);
+      const data = await attempt(`models/${encodeURIComponent(model)}:generateContent`, { method: 'POST', body }, signal, settings.model ? ATTEMPT_MS * 2 : ATTEMPT_MS);
       const reply = data.candidates?.[0]?.content?.parts?.filter(p => !p.thought).map(p => p.text || '').join('') || '';
       let raw = JSON.parse(reply.replace(/^```(json)?|```$/g, '').trim());
       if (Array.isArray(raw)) raw = raw[0];
       return { ...normalize(mode, raw), source: { provider: 'gemini', label: `Visual estimate (Google ${model})`, retrievedAt: new Date().toISOString() } };
     } catch (err) {
       // Retry another model only when this one is unavailable or out of quota.
-      if (![403, 404, 429, 500, 503].includes(err.status)) throw err;
+      tried.push(`${model}: ${err.status || err.message}`);
       lastError = err;
+      if (err.name !== 'TimeoutError' && ![403, 404, 429, 500, 503].includes(err.status)) break;
     }
   }
+  lastError.tried = tried.join('; ');
   throw lastError;
 }
 
 export const isDemo = () => !settings.apiKey;
 
-export function recognize({ mode, image, coords, signal }) {
-  return isDemo() ? demo(mode, signal) : gemini(mode, image, coords, signal);
+export function recognize({ mode, image, coords, signal, onModel }) {
+  return isDemo() ? demo(mode, signal) : gemini(mode, image, coords, signal, onModel);
 }
