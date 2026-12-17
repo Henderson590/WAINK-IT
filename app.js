@@ -3,6 +3,8 @@ import { recognize, isDemo } from './recognition.js';
 
 const $ = s => document.querySelector(s);
 const scanner = $('#scanner'), video = $('#video'), still = $('#still'), sheet = $('#sheet'), body = $('#body');
+const VERSION = '1.1';
+let lastOutcome = null;
 let mode = 'vehicle', stream, job, cameraStarting = false, stillImage = null;
 
 // Builds DOM with text nodes only, so model output is never parsed as HTML.
@@ -182,24 +184,27 @@ async function scan() {
     scanner.classList.add('locked');
     setStatus(result.category === 'unknown' ? 'No subject found' : 'Scan successful');
     feedback('success');
-    showResult(result, { image, coords, mode: scanMode });
+    present(() => showResult(result, { image, coords, mode: scanMode }));
   } catch (err) {
-    if (err.name === 'AbortError') return;
-    const why = err.name === 'TimeoutError' ? 'The scan took too long.'
+    if (controller.byUser) return;
+    const why = err.name === 'TimeoutError' || controller.signal.reason?.name === 'TimeoutError' ? 'The scan took too long.'
+      : err.name === 'AbortError' ? 'The scan was interrupted, usually because the app went into the background. Scan again.'
       : err.status === 429 ? 'You have hit the free limit for now. Wait a minute, or try again tomorrow.'
       : [400, 401, 403].includes(err.status) ? `Google rejected the request. Check your key in Settings. (${err.message})`
       : `Recognition unavailable. (${err.message})`;
-    show('Scan failed', para(why), button('Close', () => sheet.close()), button('Enter it manually', () => openSearch(scanMode), 'primary'));
+    setStatus('Scan failed');
+    present(() => show('Scan failed', para(why), button('Close', () => sheet.close()), button('Enter it manually', () => openSearch(scanMode), 'primary')), why);
   } finally {
     clearTimeout(timeout);
-    job = null;
+    if (job === controller) job = null;
     scanner.classList.remove('busy');
     $('#cancel').hidden = true;
     $('#hint').hidden = false;
     $('#scan').disabled = false;
   }
 }
-$('#cancel').onclick = () => { job?.abort(); job = null; ready(); setStatus('Scan cancelled'); };
+function cancelScan() { if (job) job.byUser = true; job?.abort(); job = null; }
+$('#cancel').onclick = () => { cancelScan(); ready(); setStatus('Scan cancelled'); };
 
 /* press and hold */
 const scanBtn = $('#scan');
@@ -220,6 +225,20 @@ scanBtn.addEventListener('click', e => {
 scanBtn.addEventListener('contextmenu', e => e.preventDefault());
 
 /* ---------- results ---------- */
+// Every finished scan must be visible: keep it for reopening, and fall back to a plain alert.
+function present(render, fallback) {
+  lastOutcome = render;
+  $('#last').hidden = false;
+  try {
+    render();
+    const box = sheet.getBoundingClientRect();
+    if (!sheet.open || box.height < 60 || box.top >= innerHeight) throw new Error('the result panel did not appear');
+  } catch (err) {
+    alert(`${fallback || $('#body h3')?.textContent || 'Scan finished'}\n\nDisplay problem: ${err.message}`);
+  }
+}
+$('#last').onclick = () => present(lastOutcome);
+
 const years = id => id.year ? String(id.year) : id.yearRange ? `${id.yearRange[0]} to ${id.yearRange[1]} (approx.)` : '';
 const vehicleName = id => [id.make, id.model].filter(Boolean).join(' ');
 
@@ -486,7 +505,8 @@ async function openSettings() {
     el('div', { className: 'row' }, button('Export JSON', () => exportScans('json')), button('Export CSV', () => exportScans('csv'))),
     clear,
     el('h4', {}, 'About'),
-    el('div', { className: 'row' }, button('Privacy', openPrivacy), button('About and credits', openAbout)));
+    el('div', { className: 'row' }, button('Privacy', openPrivacy), button('About and credits', openAbout)),
+    para(`Version ${VERSION}`, 'dim'));
 }
 
 function openPrivacy() {
@@ -516,12 +536,12 @@ document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
   document.querySelectorAll('[data-mode]').forEach(x => x.setAttribute('aria-pressed', x === b));
 });
 const open = { collection: openCollection, search: () => openSearch(), settings: openSettings };
-document.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { job?.abort(); job = null; open[b.dataset.open](); });
+document.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { cancelScan(); open[b.dataset.open](); });
 $('#close').onclick = () => sheet.close();
 sheet.addEventListener('close', ready);
 $('#enable').onclick = startCamera;
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { job?.abort(); job = null; release(); stopCamera(); }
+  if (document.hidden) { job?.abort(); release(); stopCamera(); }
   else if (!stillImage) startCamera();
 });
 addEventListener('online', ready);
